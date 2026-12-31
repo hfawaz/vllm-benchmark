@@ -1,0 +1,50 @@
+# One MLflow run is created per invocation.
+target:
+  api_base_url: https://llm.example.com/qwen3-6-35b-a3b-fp8/v1
+  api_key_env: OPENAI_API_KEY
+  # Set true only when targeting an ingress with a self-signed or private CA.
+  insecure: false
+
+mlflow:
+  tracking_uri: http://localhost:5000
+  experiment_name: vllm-benchmark
+  run_name: random-1024-in-128-out  # Workload label; served model ID is prepended.
+  run_type: benchmark  # Use smoke for verification runs.
+  tags: {}  # Optional string key-value tags for filtering runs in MLflow.
+  upload_artifacts: true  # Uses your configured MLflow artifact store credentials.
+
+output_dir: results
+
+# Runner-managed warmup using fresh random prompts disjoint from the measured dataset.
+# Avoids vllm bench serve --num-warmups repeating input_requests[0] into the prefix cache.
+warmup:
+  num_requests: 3  # Set 0 to disable.
+  input_tokens: 64
+  output_tokens: 16
+
+# Keys are vllm bench serve flags (hyphens or underscores accepted).
+benchmark:
+  backend: openai-chat
+  endpoint: /v1/chat/completions
+  model: null  # Discover served model ID from /v1/models.
+  tokenizer: Qwen/Qwen3.6-35B-A3B-FP8
+  dataset-name: random
+  num-prompts: 100
+  random-input-len: 1024
+  random-output-len: 128
+  random-range-ratio: 0.0
+  seed: 42
+  request-rate: 2  # Requests per second; use "inf" for saturation.
+  max-concurrency: 8
+  burstiness: 1.0
+  num-warmups: 0  # Keep 0; use top-level warmup so measured prompts are not pre-cached.
+  ignore-eos: true
+  extra-body:
+    chat_template_kwargs:
+      enable_thinking: false
+  percentile-metrics: ttft,tpot,itl,e2el
+  metric-percentiles: "50,90,95,99"
+  save-detailed: true
+  disable-tqdm: true
+  # Native vLLM goodput SLOs (milliseconds): TTFT <= 5s, TPOT <= 1000/30 ms.
+  goodput: ["ttft:5000", "tpot:33.333333333333336"]

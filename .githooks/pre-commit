@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Pre-commit linter for Python (ruff) and minimal YAML (yamllint).
+# Intentionally excludes pytest; run tests separately.
+# Usage:
+#   .githooks/pre-commit        # Lint staged Python and YAML files (Git hook mode)
+#   .githooks/pre-commit --all  # Lint all tracked/non-ignored Python and YAML files
+
+IMAGE="${BENCH_IMAGE:-vllm-benchmark:0.36.0}"
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+MODE="staged"
+
+if [ "${1:-}" = "--all" ]; then
+  MODE="all"
+elif [ "$#" -gt 0 ]; then
+  echo "Usage: $0 [--all]" >&2
+  exit 2
+fi
+
+py_files=()
+yaml_files=()
+
+collect_file() {
+  local path="$1"
+  case "$path" in
+    *.py) py_files+=("$path") ;;
+    *.yaml|*.yml) yaml_files+=("$path") ;;
+  esac
+}
+
+if [ "$MODE" = "all" ]; then
+  while IFS= read -r -d '' file; do
+    [ -f "$REPO_ROOT/$file" ] && collect_file "$file"
+  done < <(git -C "$REPO_ROOT" ls-files --cached --others --exclude-standard -z -- '*.py' '*.yaml' '*.yml')
+  TARGET_DIR="$REPO_ROOT"
+else
+  while IFS= read -r -d '' file; do
+    collect_file "$file"
+  done < <(git -C "$REPO_ROOT" diff --cached --name-only --diff-filter=ACMR -z)
+
+  if [ "${#py_files[@]}" -eq 0 ] && [ "${#yaml_files[@]}" -eq 0 ]; then
+    exit 0
+  fi
+
+  STAGE_DIR="$(mktemp -d)"
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+
+  for cfg in pyproject.toml .yamllint.yaml; do
+    if git -C "$REPO_ROOT" cat-file -e ":$cfg" 2>/dev/null; then
+      git -C "$REPO_ROOT" show ":$cfg" > "$STAGE_DIR/$cfg"
+    elif [ -f "$REPO_ROOT/$cfg" ]; then
+      cp "$REPO_ROOT/$cfg" "$STAGE_DIR/$cfg"
+    fi
+  done
+
+  for file in "${py_files[@]}" "${yaml_files[@]}"; do
+    mkdir -p "$STAGE_DIR/$(dirname "$file")"
+    git -C "$REPO_ROOT" show ":$file" > "$STAGE_DIR/$file"
+  done
+
+  TARGET_DIR="$STAGE_DIR"
+fi
+
+if [ "${#py_files[@]}" -eq 0 ] && [ "${#yaml_files[@]}" -eq 0 ]; then
+  exit 0
+fi
+
+find_tool() {
+  local name="$1"
+  if command -v "$name" >/dev/null 2>&1; then
+    command -v "$name"
+  elif [ -x "$REPO_ROOT/.venv/bin/$name" ]; then
+    printf '%s\n' "$REPO_ROOT/.venv/bin/$name"
+  fi
+}
+
+RUFF_BIN="$(find_tool ruff || true)"
+YAMLLINT_BIN="$(find_tool yamllint || true)"
+
+can_run_local=true
+if [ "${#py_files[@]}" -gt 0 ] && [ -z "$RUFF_BIN" ]; then
+  can_run_local=false
+fi
+if [ "${#yaml_files[@]}" -gt 0 ] && [ -z "$YAMLLINT_BIN" ]; then
+  can_run_local=false
+fi
+
+if [ "$can_run_local" = true ]; then
+  status=0
+  if [ "${#py_files[@]}" -gt 0 ]; then
+    (cd "$TARGET_DIR" && "$RUFF_BIN" check --no-cache "${py_files[@]}") || status=1
+  fi
+  if [ "${#yaml_files[@]}" -gt 0 ]; then
+    (cd "$TARGET_DIR" && "$YAMLLINT_BIN" "${yaml_files[@]}") || status=1
+  fi
+  exit "$status"
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+  echo "Pre-commit lint requires ruff/yamllint locally or Docker with $IMAGE." >&2
+  echo "Install dependencies (pip install -r requirements.txt) or build the Docker image." >&2
+  exit 1
+fi
+
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  echo "Docker image $IMAGE not found. Build it with: docker build -t $IMAGE ." >&2
+  exit 1
+fi
+
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "$TARGET_DIR:/work:ro" \
+  --entrypoint python "$IMAGE" -c '
+import shutil, subprocess, sys
+
+image = sys.argv[1]
+num_py = int(sys.argv[2])
+py_files = sys.argv[3 : 3 + num_py]
+yaml_files = sys.argv[3 + num_py :]
+status = 0
+
+if py_files:
+    if not shutil.which("ruff"):
+        sys.exit(f"ruff is not installed in {image}. Rebuild with: docker build -t {image} .")
+    if subprocess.call(["ruff", "check", "--no-cache", *py_files]) != 0:
+        status = 1
+
+if yaml_files:
+    if not shutil.which("yamllint"):
+        sys.exit(f"yamllint is not installed in {image}. Rebuild with: docker build -t {image} .")
+    if subprocess.call(["yamllint", *yaml_files]) != 0:
+        status = 1
+
+sys.exit(status)
+' "$IMAGE" "${#py_files[@]}" "${py_files[@]}" "${yaml_files[@]}"

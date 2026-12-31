@@ -1,0 +1,73 @@
+# One MLflow run is created per invocation.
+target:
+  api_base_url: https://llm.example.com/qwen3-6-35b-a3b-fp8/v1
+  api_key_env: OPENAI_API_KEY
+  # Set true only when targeting an ingress with a self-signed or private CA.
+  insecure: false
+
+mlflow:
+  tracking_uri: http://localhost:5000
+  experiment_name: vllm-benchmark
+  run_name: production-baseline  # Workload label; served model ID is prepended.
+  run_type: benchmark  # Use smoke for verification runs.
+  tags:
+    study: qwen3-6-goodput
+    xp: baseline
+    stage: prod
+    hardware: 2xL4
+  upload_artifacts: true  # Uses your configured MLflow artifact store credentials.
+
+output_dir: results
+
+# Runner-managed warmup using fresh random prompts disjoint from the measured dataset.
+# Avoids vllm bench serve --num-warmups repeating input_requests[0] into the prefix cache.
+warmup:
+  num_requests: 3  # Set 0 to disable.
+  input_tokens: 64
+  output_tokens: 16
+
+# Generate token lengths and synthetic prompts from the observed production distribution.
+simulation:
+  data_path: data/data.csv  # Relative to this configuration file.
+  duration_seconds: 600
+  # Pooled vLLM log observations from Nov 24–Dec 24, 2026 (8,717 samples).
+  prefix_cache:
+    enabled: true
+    num_prefixes: 3
+    sampling_interval_seconds: 10
+    hit_rate_percentiles:
+      0: 0.0
+      42.75: 0.0
+      45: 0.3
+      50: 15.2
+      60: 34.2
+      70: 42.6
+      80: 61.18
+      90: 79.5
+      95: 86.2
+      99: 96.6
+      100: 97.2
+
+# Keys are vllm bench serve flags (hyphens or underscores accepted).
+benchmark:
+  backend: openai-chat
+  endpoint: /v1/chat/completions
+  model: null  # Discover served model ID from /v1/models.
+  tokenizer: Qwen/Qwen3.6-35B-A3B-FP8
+  dataset-name: custom  # Native synthetic text corrected for the selected tokenizer.
+  # num-prompts: 1000  # Optional override of the duration-based request count.
+  seed: 42
+  request-rate: 0.03  # Use the historical mean RPS; override to increase load.
+  burstiness: 0.6  # Approximate the observed per-second request count variability.
+  # max-concurrency: 32  # Optional client-side limit.
+  num-warmups: 0  # Keep 0; use top-level warmup so measured prompts are not pre-cached.
+  ignore-eos: true
+  extra-body:
+    chat_template_kwargs:
+      enable_thinking: false
+  percentile-metrics: ttft,tpot,itl,e2el
+  metric-percentiles: "50,90,95,99"
+  save-detailed: true
+  disable-tqdm: false
+  # Native vLLM goodput SLOs (milliseconds): TTFT <= 5s, TPOT <= 1000/30 ms.
+  goodput: ["ttft:5000", "tpot:33.333333333333336"]
